@@ -140,11 +140,13 @@ def fetch_lhb(date_str):
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_kline(code, end_date):
+    import akshare as ak
     end = end_date.replace("-", "")
     errs = []
+
+    # 1) 东财新接口
     try:
-        import akshare as ak
-        raw = ak.stock_zh_a_hist(
+        raw = ak.stock_zh_a_hist_em(
             symbol=code, period="daily",
             start_date="20230101", end_date=end, adjust="qfq",
         )
@@ -155,17 +157,34 @@ def fetch_kline(code, end_date):
     except Exception as e:
         errs.append(f"东财异常:{str(e)[:50]}")
 
+    # 2) 腾讯备用源
     try:
-        import akshare as ak
         prefix = "sh" if str(code).startswith("6") else "sz"
-        raw = ak.stock_zh_a_daily(
+        raw = ak.stock_zh_a_hist_tx(
             symbol=f"{prefix}{code}",
             start_date="20230101", end_date=end, adjust="qfq",
         )
         df = normalize_kline(raw)
         if df is not None and len(df) >= 60:
             return df, ""
-        errs.append("新浪空/不足")
+        errs.append("腾讯空/不足")
+    except Exception as e:
+        errs.append(f"腾讯异常:{str(e)[:50]}")
+
+    # 3) 新浪新接口（存在则用）
+    try:
+        prefix = "sh" if str(code).startswith("6") else "sz"
+        func = getattr(ak, "stock_zh_a_hist_si", None)
+        if func:
+            raw = func(
+                symbol=f"{prefix}{code}",
+                period="daily",
+                start_date="20230101", end_date=end, adjust="qfq",
+            )
+            df = normalize_kline(raw)
+            if df is not None and len(df) >= 60:
+                return df, ""
+            errs.append("新浪空/不足")
     except Exception as e:
         errs.append(f"新浪异常:{str(e)[:50]}")
 

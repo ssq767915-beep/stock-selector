@@ -1,0 +1,5 @@
+pandas>=2.0
+numpy>=1.24
+akshare>=1.14
+matplotlib
+streamlit>=1.30

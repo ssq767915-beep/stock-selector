@@ -1000,4 +1000,197 @@ def main():
                 sentiment = {"state": "unknown", "text": "已关闭情绪过滤", "zt": None, "dt": None, "zb": None}
 
             eff_min_score = min_score
-            max_output =
+            max_output = 5
+            if use_sentiment:
+                if sentiment["state"] == "extreme_weak":
+                    eff_min_score += 10
+                    max_output = 1
+                elif sentiment["state"] == "weak":
+                    eff_min_score += 5
+                    max_output = 2
+            cfg["thresholds"]["min_score"] = eff_min_score
+
+            progress = st.progress(0)
+            status = st.empty()
+            passed = []
+            reasons = Counter()
+            kline_fail = 0
+            kline_samples = []
+            total = len(lhb)
+
+            for i, (_, row) in enumerate(lhb.iterrows()):
+                code = str(row["code"]).zfill(6)
+                status.text(f"处理 {i+1}/{total}：{code} {row['name']}")
+                progress.progress((i + 1) / max(total, 1))
+
+                kline, kerr = fetch_kline(code, date)
+                feat = compute_features(kline, cfg, gain_days) if kline is not None else None
+                if feat is None:
+                    kline_fail += 1
+                    reasons["K线拉取失败/不足120根"] += 1
+                    if kerr and len(kline_samples) < 5:
+                        kline_samples.append(f"{code}: {kerr}")
+                    continue
+
+                res, reason = evaluate(row, feat, cfg, dept=None, themes=themes,
+                                       sentiment_state=sentiment["state"])
+                if res is None:
+                    reasons[reason] += 1
+                    continue
+
+                dept = fetch_dept(code, date)
+                if dept is not None:
+                    res2, reason2 = evaluate(row, feat, cfg, dept=dept, themes=themes,
+                                             sentiment_state=sentiment["state"])
+                    if res2 is None:
+                        reasons[reason2] += 1
+                        continue
+                    res = res2
+
+                passed.append(res)
+
+            progress.empty()
+            status.empty()
+
+            passed.sort(key=lambda x: x["score"], reverse=True)
+            top = passed[:max_output]
+
+            st.session_state["top"] = top
+            st.session_state["run_date"] = date
+            st.session_state["sentiment_text"] = sentiment["text"]
+            st.session_state["sentiment_state"] = sentiment["state"]
+            st.session_state["diag"] = {
+                "raw": raw_count,
+                "after_filter": after_filter,
+                "kline_fail": kline_fail,
+                "passed": len(passed),
+                "eff_min_score": eff_min_score,
+                "max_output": max_output,
+                "reasons": reasons,
+                "kline_samples": kline_samples,
+                "sentiment_text": sentiment["text"],
+                "sentiment_state": sentiment["state"],
+            }
+
+        top = st.session_state.get("top")
+        run_date = st.session_state.get("run_date")
+        diag = st.session_state.get("diag")
+
+        if top is not None:
+            if st.session_state.get("sentiment_text"):
+                st.info("市场情绪：" + st.session_state["sentiment_text"])
+
+            if not top:
+                st.warning("今日无符合条件标的，宁缺毋滥，建议空仓。")
+            else:
+                st.success(f"{run_date} 选出前 {len(top)} 只")
+                for i, r in enumerate(top, 1):
+                    st.markdown(card_html(i, r), unsafe_allow_html=True)
+
+                df = pd.DataFrame(top)
+                csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
+                st.download_button("📄 下载 CSV", csv_bytes,
+                                   file_name=f"result_{run_date}.csv", mime="text/csv",
+                                   use_container_width=True)
+
+                png_path = f"/tmp/chart_{run_date}.png"
+                make_overall_png(top, png_path)
+                with open(png_path, "rb") as f:
+                    png_bytes = f.read()
+                st.download_button("🖼️ 下载图片（红金蓝条形图）", png_bytes,
+                                   file_name=f"chart_{run_date}.png", mime="image/png",
+                                   use_container_width=True)
+
+            if diag:
+                with st.expander("🔍 诊断信息（为什么没选出来）", expanded=(len(top) == 0)):
+                    st.write(f"当日龙虎榜原始：{diag['raw']}；剔除ST/板块后：{diag['after_filter']}")
+                    st.write(f"K线失败/不足：{diag['kline_fail']}")
+                    st.write(f"情绪状态：{diag['sentiment_text']}")
+                    st.write(f"实际门槛：{diag['eff_min_score']}分；最多输出：{diag['max_output']}只")
+                    st.write(f"最终通过：{diag['passed']}；输出：{len(top)}")
+                    if diag["kline_samples"]:
+                        st.caption("K线失败示例：" + " ； ".join(diag["kline_samples"]))
+                    if diag["reasons"]:
+                        rd = pd.DataFrame(diag["reasons"].items(), columns=["淘汰原因", "数量"]).sort_values("数量", ascending=False)
+                        st.dataframe(rd, use_container_width=True, hide_index=True)
+
+    with tab_bt:
+        st.subheader("🧪 历史回测")
+        st.caption("回测使用与当日选股相同的门槛，但默认关闭题材加分，避免未来函数。回测前请先在上方设置好参数。")
+
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            bt_end = st.text_input("回测截止日期（YYYY-MM-DD）", value=default_date, key="bt_end")
+        with col2:
+            bt_days = st.slider("回测最近几个交易日", 1, 25, 20, 1)
+        with col3:
+            bt_hold = st.selectbox("重点查看周期", [1, 3, 5], index=0)
+
+        include_dept_bt = st.checkbox("回测包含营业部明细（更准但更慢）", value=False)
+        use_sentiment_bt = st.checkbox("回测启用情绪过滤（逐日判断）", value=False)
+
+        if st.button("开始回测", use_container_width=True, type="primary", key="run_bt_btn"):
+            with st.spinner("回测中，首次可能较慢..."):
+                bt_res = run_backtest(
+                    cfg, bt_end, bt_days, bt_hold,
+                    include_dept=include_dept_bt,
+                    use_sentiment_bt=use_sentiment_bt,
+                )
+
+            if bt_res is None:
+                st.warning("没有可回测的交易日。")
+            else:
+                summary = bt_res["summary"]
+                daily_df = bt_res["daily"]
+                trades_df = bt_res["trades"]
+                diag_bt = bt_res["diag"]
+
+                st.markdown("### 📊 回测汇总")
+                m1, m2, m3 = st.columns(3)
+                m1.metric("回测交易日", f"{summary['n_days']} 天")
+                m2.metric("有信号天数", f"{summary['days_with_lhb'] - summary['days_no_signal']} 天")
+                m3.metric("总信号数", f"{summary['total_signals']} 只")
+
+                c1, c2, c3 = st.columns(3)
+                c1.metric("次日收盘胜率", f"{summary['next_close_win_rate']*100:.1f}%" if pd.notna(summary['next_close_win_rate']) else "—")
+                c2.metric("次日收盘平均", f"{summary['next_close_avg']:.2f}%" if pd.notna(summary['next_close_avg']) else "—")
+                c3.metric("次日开盘溢价胜率", f"{summary['next_open_win_rate']*100:.1f}%" if pd.notna(summary['next_open_win_rate']) else "—")
+
+                c4, c5, c6 = st.columns(3)
+                c4.metric("次日开盘买/收盘卖胜率", f"{summary['next_intraday_win_rate']*100:.1f}%" if pd.notna(summary['next_intraday_win_rate']) else "—")
+                c5.metric("Top1 次日收盘胜率", f"{summary['top1_win_rate']*100:.1f}%" if pd.notna(summary['top1_win_rate']) else "—")
+                c6.metric("Top1 次日收盘平均", f"{summary['top1_avg']:.2f}%" if pd.notna(summary['top1_avg']) else "—")
+
+                c7, c8, c9 = st.columns(3)
+                c7.metric(f"{bt_hold}日胜率（重点周期）",
+                          f"{summary[f'd{bt_hold}_win_rate']*100:.1f}%" if pd.notna(summary[f'd{bt_hold}_win_rate']) else "—")
+                c8.metric(f"{bt_hold}日平均",
+                          f"{summary[f'd{bt_hold}_avg']:.2f}%" if pd.notna(summary[f'd{bt_hold}_avg']) else "—")
+                c9.metric("每日平均信号", f"{summary['avg_signals_per_day']:.2f} 只")
+
+                st.caption("次日收盘胜率=次日收盘价相对信号日收盘价上涨的比例；次日开盘溢价胜率=次日开盘价相对信号日收盘价上涨的比例。")
+                st.caption("可买入口径：已剔除次日一字板。")
+
+                with st.expander("📄 每日明细", expanded=False):
+                    st.dataframe(daily_df, use_container_width=True, hide_index=True)
+
+                with st.expander("📋 个股明细（可下载CSV）", expanded=False):
+                    if len(trades_df) > 0:
+                        st.dataframe(trades_df, use_container_width=True, hide_index=True)
+                        bt_csv = trades_df.to_csv(index=False).encode("utf-8-sig")
+                        st.download_button("下载回测明细 CSV", bt_csv,
+                                           file_name=f"backtest_{bt_end}.csv", mime="text/csv",
+                                           use_container_width=True)
+                    else:
+                        st.write("本次回测没有产生信号。")
+
+                with st.expander("🔍 回测诊断", expanded=False):
+                    if diag_bt["reasons"]:
+                        rd = pd.DataFrame(diag_bt["reasons"].items(), columns=["淘汰原因", "数量"]).sort_values("数量", ascending=False)
+                        st.dataframe(rd, use_container_width=True, hide_index=True)
+                    if diag_bt["kline_samples"]:
+                        st.caption("K线失败示例：" + " ； ".join(diag_bt["kline_samples"]))
+
+
+if __name__ == "__main__":
+    main()

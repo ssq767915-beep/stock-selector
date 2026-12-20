@@ -19,6 +19,7 @@ DEFAULT_CFG = {
     },
     "thresholds": {
         "min_score": 25,
+        "gain_days": 10,
         "max_gain_10d": 30.0,
         "gain10_best_min": 5.0,
         "gain10_best_max": 20.0,
@@ -102,8 +103,8 @@ def normalize_kline(df):
         "收盘": "close", "close": "close",
         "最高": "high", "high": "high",
         "最低": "low", "low": "low",
-        "成交量": "volume", "volume": "volume",
-        "成交额": "amount", "amount": "amount",
+        "成交量": "volume", "volume": "volume", "vol": "volume",
+        "成交额": "amount", "amount": "amount", "成交金额": "amount",
         "涨跌幅": "pct_chg", "pct_chg": "pct_chg",
         "换手率": "turnover", "turnover": "turnover",
     }
@@ -158,12 +159,29 @@ def fetch_lhb(date_str):
     return df.drop_duplicates(subset=["code"], keep="first").reset_index(drop=True), ""
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def fetch_kline(code, end_date):
     import akshare as ak
     end = end_date.replace("-", "")
     errs = []
 
+    # 1) 腾讯优先，抗限流
+    try:
+        prefix = "sh" if str(code).startswith("6") else "sz"
+        raw = ak.stock_zh_a_hist_tx(
+            symbol=f"{prefix}{code}",
+            start_date="20230101", end_date=end, adjust="qfq",
+        )
+        if raw is not None and "volume" not in raw.columns and "amount" in raw.columns:
+            raw = raw.rename(columns={"amount": "volume"})
+        df = normalize_kline(raw)
+        if df is not None and len(df) >= 60:
+            return df, ""
+        errs.append("腾讯空/不足")
+    except Exception as e:
+        errs.append(f"腾讯异常:{str(e)[:50]}")
+
+    # 2) 东财备用
     try:
         raw = ak.stock_zh_a_hist_em(
             symbol=code, period="daily",
@@ -176,27 +194,18 @@ def fetch_kline(code, end_date):
     except Exception as e:
         errs.append(f"东财异常:{str(e)[:50]}")
 
-    try:
-        prefix = "sh" if str(code).startswith("6") else "sz"
-        raw = ak.stock_zh_a_hist_tx(
-            symbol=f"{prefix}{code}",
-            start_date="20230101", end_date=end, adjust="qfq",
-        )
-        df = normalize_kline(raw)
-        if df is not None and len(df) >= 60:
-            return df, ""
-        errs.append("腾讯空/不足")
-    except Exception as e:
-        errs.append(f"腾讯异常:{str(e)[:50]}")
-
+    # 3) 新浪备用
     try:
         prefix = "sh" if str(code).startswith("6") else "sz"
         func = getattr(ak, "stock_zh_a_hist_si", None)
         if func:
-            raw = func(
-                symbol=f"{prefix}{code}",
-                start_date="20230101", end_date=end, adjust="qfq",
-            )
+            try:
+                raw = func(
+                    symbol=f"{prefix}{code}",
+                    start_date="20230101", end_date=end, adjust="qfq",
+                )
+            except TypeError:
+                raw = func(symbol=f"{prefix}{code}", start_date="20230101", end_date=end)
             df = normalize_kline(raw)
             if df is not None and len(df) >= 60:
                 return df, ""
@@ -317,7 +326,18 @@ def find_latest_lhb_date():
     return None
 
 
-def compute_features(kline, cfg):
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_trade_dates():
+    try:
+        import akshare as ak
+        df = ak.tool_trade_date_hist_sina()
+        col = "trade_date" if "trade_date" in df.columns else df.columns[0]
+        return pd.to_datetime(df[col]).dt.strftime("%Y-%m-%d").tolist()
+    except Exception:
+        return pd.bdate_range("2023-01-01", datetime.now()).strftime("%Y-%m-%d").tolist()
+
+
+def compute_features(kline, cfg, gain_days=10):
     if kline is None or len(kline) < cfg["universe"]["min_kline_bars"]:
         return None
     df = kline.copy().reset_index(drop=True)
@@ -329,7 +349,11 @@ def compute_features(kline, cfg):
     if any(pd.isna(x) for x in (close, ma5, ma10, ma20, ma60)):
         return None
 
-    gain10 = (close / float(df["close"].iloc[-11]) - 1) * 100 if len(df) >= 11 else np.nan
+    if len(df) > gain_days:
+        base = float(df["close"].iloc[-1 - gain_days])
+        gain = (close / base - 1) * 100 if base else np.nan
+    else:
+        gain = np.nan
 
     thresh = cfg["thresholds"]["limit_up_pct"]
     pct_last = float(last["pct_chg"]) if pd.notna(last["pct_chg"]) else 0.0
@@ -377,7 +401,7 @@ def compute_features(kline, cfg):
 
     return dict(
         close=close, ma5=ma5, ma10=ma10, ma20=ma20, ma60=ma60,
-        gain10=gain10, board=board, gc_days=gc_days, pos_ratio=pos_ratio,
+        gain=gain, gain_days=gain_days, board=board, gc_days=gc_days, pos_ratio=pos_ratio,
         high_vol=high_vol, long_upper=long_upper, ma20_slope_up=ma20_slope_up,
         close_dev_ma5=(close / ma5 - 1) if ma5 else 0.0,
         is_yizi=is_yizi, platform_breakout=platform_breakout, open_pct=open_pct,
@@ -400,6 +424,7 @@ def evaluate(row, feat, cfg, dept=None, themes=None, sentiment_state="unknown"):
     sc = cfg["scoring"]
     code = str(row["code"]).zfill(6)
     name = str(row["name"])
+    gain_days = th.get("gain_days", 10)
 
     if any(k in name for k in cfg["universe"]["exclude_name_keywords"]):
         return None, "ST/退市"
@@ -414,10 +439,10 @@ def evaluate(row, feat, cfg, dept=None, themes=None, sentiment_state="unknown"):
         if feat["ma5"] < feat["ma10"] < feat["ma20"] < feat["ma60"]:
             return None, "空头排列"
 
-    if pd.isna(feat["gain10"]):
-        return None, "10日涨幅缺失"
-    if feat["gain10"] > th["max_gain_10d"]:
-        return None, "10日涨幅超限"
+    if pd.isna(feat["gain"]):
+        return None, f"{gain_days}日涨幅缺失"
+    if feat["gain"] > th["max_gain_10d"]:
+        return None, f"{gain_days}日涨幅超限"
 
     if pd.isna(row.get("turnover")):
         return None, "换手率缺失"
@@ -470,15 +495,19 @@ def evaluate(row, feat, cfg, dept=None, themes=None, sentiment_state="unknown"):
             position += max(5, sc["position"]["first_board"] - 5); tags.append("首板")
     elif feat["board"] == 2:
         position += sc["position"]["second_board"]; tags.append("二板")
-        if (themes and code in themes):
+        if themes and code in themes:
             position += sc["position"]["second_board_theme_bonus"]; tags.append("二板主线")
     elif feat["board"] >= 3:
         position += sc["position"]["three_plus_board"]; tags.append(f"{feat['board']}连板高位")
 
     if 2 <= pct <= 10:
         position += sc["position"]["gain_2_10"]; tags.append("当日涨幅适中")
-    if th["gain10_best_min"] <= feat["gain10"] <= th["gain10_best_max"]:
-        position += sc["position"]["gain_best_5_20"]; tags.append("10日涨幅适中")
+    if gain_days >= 5:
+        if th["gain10_best_min"] <= feat["gain"] <= th["gain10_best_max"]:
+            position += sc["position"]["gain_best_5_20"]; tags.append(f"{gain_days}日涨幅适中")
+    else:
+        if 1 <= feat["gain"] <= 8:
+            position += sc["position"]["gain_best_5_20"]; tags.append(f"{gain_days}日涨幅适中")
     if th["turnover_best_min"] <= turnover <= th["turnover_best_max"]:
         position += sc["position"]["turnover_best"]; tags.append("换手适中")
     elif turnover > 20:
@@ -553,12 +582,46 @@ def evaluate(row, feat, cfg, dept=None, themes=None, sentiment_state="unknown"):
         code=code, name=name, close=feat["close"], pct_chg=pct,
         turnover=turnover, lhb_net=lhb_net,
         net_ratio=round(net_ratio * 100, 2),
-        gain10=round(feat["gain10"], 2), board=feat["board"],
+        gain_days=gain_days,
+        gain_pct=round(feat["gain"], 2) if pd.notna(feat["gain"]) else np.nan,
+        board=feat["board"],
         score=total, prob=map_prob(total, cfg, sentiment_state),
         trend_score=trend, position_score=position,
         money_score=money, theme_score=theme_score,
         tags="、".join(tags),
     ), None
+
+
+def filter_universe(df, cfg):
+    if df is None or len(df) == 0:
+        return df
+    out = df[
+        ~df["name"].apply(lambda n: any(k in str(n) for k in cfg["universe"]["exclude_name_keywords"]))
+    ].reset_index(drop=True)
+    out = out[
+        ~out["code"].apply(lambda c: any(str(c).startswith(p) for p in cfg["universe"]["exclude_prefixes"]))
+    ].reset_index(drop=True)
+    return out
+
+
+def precheck_lhb_row(row, cfg):
+    th = cfg["thresholds"]
+    code = str(row["code"]).zfill(6)
+    name = str(row["name"])
+    if any(k in name for k in cfg["universe"]["exclude_name_keywords"]):
+        return "ST/退市"
+    if any(code.startswith(p) for p in cfg["universe"]["exclude_prefixes"]):
+        return "板块剔除"
+    if pd.isna(row.get("turnover")):
+        return "换手率缺失"
+    turnover = float(row["turnover"])
+    if not (th["turnover_min"] <= turnover <= th["turnover_max"]):
+        return "换手率不符"
+    if pd.isna(row.get("pct_chg")):
+        return "涨跌幅缺失"
+    if float(row["pct_chg"]) <= 0:
+        return "收跌/跌停"
+    return None
 
 
 def make_overall_png(rows, out_path):
@@ -604,6 +667,9 @@ def card_html(i, r):
         bar("位置/形态", r["position_score"], "#d4af37") +
         bar("趋势", r["trend_score"], "#1f77b4")
     )
+    gain_txt = ""
+    if pd.notna(r.get("gain_pct", np.nan)):
+        gain_txt = f' · {r.get("gain_days",10)}日涨幅 {r.get("gain_pct"):.1f}%'
     return (
         f'<div style="border:1px solid #e5e5e5; border-radius:14px; padding:14px; '
         f'margin-bottom:12px; background:#fff; box-shadow:0 1px 3px rgba(0,0,0,0.05);">'
@@ -614,6 +680,7 @@ def card_html(i, r):
         f'<div style="color:#666; font-size:13px; margin-top:6px;">'
         f'参考概率 <b style="color:#d62728;">{r["prob"]*100:.0f}%</b>'
         f' · 涨幅 {r["pct_chg"]:.2f}%'
+        f'{gain_txt}'
         f' · 换手 {r["turnover"]:.2f}%'
         f' · 净买占比 {r["net_ratio"]:.1f}%'
         f' · 净买 {r["lhb_net"]/1e4:.0f}万'
@@ -625,23 +692,273 @@ def card_html(i, r):
     )
 
 
+def _wr(series):
+    s = pd.to_numeric(series, errors="coerce").dropna()
+    return float((s > 0).mean()) if len(s) > 0 else np.nan
+
+
+def _avg(series):
+    s = pd.to_numeric(series, errors="coerce").dropna()
+    return float(s.mean()) if len(s) > 0 else np.nan
+
+
+def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_sentiment_bt=False):
+    trade_dates = get_trade_dates()
+    try:
+        end_str = pd.to_datetime(end_date).strftime("%Y-%m-%d")
+    except Exception:
+        end_str = datetime.now().strftime("%Y-%m-%d")
+
+    dates = [d for d in trade_dates if d <= end_str]
+    if not dates:
+        return None
+    dates = dates[-int(n_days):]
+    max_date = dates[-1]
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    kline_end_ts = pd.to_datetime(max_date) + pd.Timedelta(days=20)
+    kline_end = min(kline_end_ts, pd.to_datetime(today_str)).strftime("%Y-%m-%d")
+
+    gain_days = cfg["thresholds"].get("gain_days", 10)
+    progress = st.progress(0)
+    status = st.empty()
+
+    daily_rows = []
+    trades = []
+    diag_reasons = Counter()
+    kline_samples = []
+    total_lhb_raw = 0
+
+    for idx, d in enumerate(dates):
+        status.text(f"回测 {idx+1}/{len(dates)}：{d}")
+        lhb_raw, lhb_err = fetch_lhb(d)
+        n_raw = 0 if lhb_raw is None else len(lhb_raw)
+        total_lhb_raw += n_raw
+
+        if lhb_raw is None or len(lhb_raw) == 0:
+            daily_rows.append({
+                "date": d, "n_raw": 0, "n_after": 0, "n_passed": 0, "n_output": 0,
+                "avg_next_close_pct": np.nan, "next_close_win_rate": np.nan,
+            })
+            progress.progress((idx + 1) / len(dates))
+            continue
+
+        lhb = filter_universe(lhb_raw, cfg)
+        n_after = len(lhb)
+        if n_after == 0:
+            daily_rows.append({
+                "date": d, "n_raw": n_raw, "n_after": 0, "n_passed": 0, "n_output": 0,
+                "avg_next_close_pct": np.nan, "next_close_win_rate": np.nan,
+            })
+            progress.progress((idx + 1) / len(dates))
+            continue
+
+        sentiment_state = "unknown"
+        if use_sentiment_bt:
+            sent = fetch_sentiment(d)
+            sentiment_state = sent["state"]
+
+        local_cfg = copy.deepcopy(cfg)
+        eff_min = cfg["thresholds"]["min_score"]
+        max_out = 5
+        if use_sentiment_bt:
+            if sentiment_state == "extreme_weak":
+                eff_min += 10
+                max_out = 1
+            elif sentiment_state == "weak":
+                eff_min += 5
+                max_out = 2
+        local_cfg["thresholds"]["min_score"] = eff_min
+
+        passed = []
+        for _, row in lhb.iterrows():
+            pre = precheck_lhb_row(row, local_cfg)
+            if pre:
+                diag_reasons[pre] += 1
+                continue
+
+            code = str(row["code"]).zfill(6)
+            full, kerr = fetch_kline(code, kline_end)
+            if full is None:
+                diag_reasons["K线拉取失败/不足120根"] += 1
+                if kerr and len(kline_samples) < 5:
+                    kline_samples.append(f"{code}@{d}: {kerr}")
+                continue
+
+            hist = full[full["date"] <= d].reset_index(drop=True)
+            feat = compute_features(hist, local_cfg, gain_days)
+            if feat is None:
+                diag_reasons["K线拉取失败/不足120根"] += 1
+                continue
+
+            res, reason = evaluate(
+                row, feat, local_cfg, dept=None, themes=None,
+                sentiment_state=sentiment_state,
+            )
+            if res is None:
+                diag_reasons[reason] += 1
+                continue
+
+            if include_dept:
+                dept = fetch_dept(code, d)
+                if dept is not None:
+                    res2, reason2 = evaluate(
+                        row, feat, local_cfg, dept=dept, themes=None,
+                        sentiment_state=sentiment_state,
+                    )
+                    if res2 is None:
+                        diag_reasons[reason2] += 1
+                        continue
+                    res = res2
+
+            res["date"] = d
+            res["signal_close"] = feat["close"]
+            passed.append((res, full))
+
+        passed.sort(key=lambda x: x[0]["score"], reverse=True)
+        selected = passed[:max_out]
+        day_records = []
+
+        for rank, (res, full) in enumerate(selected, 1):
+            future = full[full["date"] > d].reset_index(drop=True)
+            signal_close = res["signal_close"]
+            next_date = np.nan
+            next_open = np.nan
+            next_close = np.nan
+            next_close_ret = np.nan
+            next_open_prem = np.nan
+            next_intraday = np.nan
+            next_one_word = False
+            ret3 = np.nan
+            ret5 = np.nan
+
+            if len(future) >= 1:
+                n1 = future.iloc[0]
+                next_date = n1["date"]
+                next_open = float(n1["open"])
+                next_close = float(n1["close"])
+                next_close_ret = (next_close / signal_close - 1) * 100
+                next_open_prem = (next_open / signal_close - 1) * 100
+                next_intraday = (next_close / next_open - 1) * 100
+                next_one_word = bool(
+                    float(n1["pct_chg"]) >= 9.8
+                    and abs(float(n1["high"]) - float(n1["low"])) / max(next_close, 1e-9) < 0.01
+                    and next_open >= signal_close * 1.095
+                )
+            if len(future) >= 3:
+                ret3 = (float(future.iloc[2]["close"]) / signal_close - 1) * 100
+            if len(future) >= 5:
+                ret5 = (float(future.iloc[4]["close"]) / signal_close - 1) * 100
+
+            rec = {
+                "date": d, "code": res["code"], "name": res["name"], "rank": rank,
+                "score": res["score"], "prob": res["prob"],
+                "pct_chg": res["pct_chg"], "turnover": res["turnover"],
+                "lhb_net": res["lhb_net"], "net_ratio": res["net_ratio"],
+                "gain_days": res.get("gain_days", gain_days),
+                "gain_pct": res.get("gain_pct", np.nan),
+                "board": res.get("board", 0), "tags": res.get("tags", ""),
+                "signal_close": signal_close,
+                "next_date": next_date, "next_open": next_open, "next_close": next_close,
+                "next_close_ret_pct": next_close_ret,
+                "next_open_prem_pct": next_open_prem,
+                "next_intraday_ret_pct": next_intraday,
+                "next_one_word": next_one_word,
+                "ret_3d_pct": ret3, "ret_5d_pct": ret5,
+            }
+            day_records.append(rec)
+            trades.append(rec)
+
+        vals = [r["next_close_ret_pct"] for r in day_records if pd.notna(r["next_close_ret_pct"])]
+        daily_rows.append({
+            "date": d,
+            "n_raw": n_raw,
+            "n_after": n_after,
+            "n_passed": len(passed),
+            "n_output": len(selected),
+            "avg_next_close_pct": float(np.mean(vals)) if vals else np.nan,
+            "next_close_win_rate": float(np.mean([v > 0 for v in vals])) if vals else np.nan,
+        })
+        progress.progress((idx + 1) / len(dates))
+
+    progress.empty()
+    status.empty()
+
+    trades_df = pd.DataFrame(trades)
+    daily_df = pd.DataFrame(daily_rows)
+
+    if len(trades_df) > 0:
+        buyable = trades_df[trades_df["next_one_word"] == False]
+        top1 = trades_df[trades_df["rank"] == 1]
+        next_close_vals = pd.to_numeric(trades_df["next_close_ret_pct"], errors="coerce")
+        summary = {
+            "n_days": len(dates),
+            "dates": dates,
+            "days_with_lhb": int((daily_df["n_raw"] > 0).sum()) if len(daily_df) else 0,
+            "days_no_signal": int((daily_df["n_output"] == 0).sum()) if len(daily_df) else 0,
+            "total_lhb": total_lhb_raw,
+            "total_signals": len(trades_df),
+            "avg_signals_per_day": len(trades_df) / max(len(dates), 1),
+            "next_close_win_rate": _wr(trades_df["next_close_ret_pct"]),
+            "next_close_avg": _avg(trades_df["next_close_ret_pct"]),
+            "next_intraday_win_rate": _wr(trades_df["next_intraday_ret_pct"]),
+            "next_intraday_avg": _avg(trades_df["next_intraday_ret_pct"]),
+            "next_open_win_rate": _wr(trades_df["next_open_prem_pct"]),
+            "next_open_avg": _avg(trades_df["next_open_prem_pct"]),
+            "next_close_win_rate_buyable": _wr(buyable["next_close_ret_pct"]) if len(buyable) else np.nan,
+            "next_intraday_win_rate_buyable": _wr(buyable["next_intraday_ret_pct"]) if len(buyable) else np.nan,
+            "d3_win_rate": _wr(trades_df["ret_3d_pct"]),
+            "d3_avg": _avg(trades_df["ret_3d_pct"]),
+            "d5_win_rate": _wr(trades_df["ret_5d_pct"]),
+            "d5_avg": _avg(trades_df["ret_5d_pct"]),
+            "top1_win_rate": _wr(top1["next_close_ret_pct"]) if len(top1) else np.nan,
+            "top1_avg": _avg(top1["next_close_ret_pct"]) if len(top1) else np.nan,
+            "max_next_close": float(next_close_vals.max()) if next_close_vals.notna().any() else np.nan,
+            "min_next_close": float(next_close_vals.min()) if next_close_vals.notna().any() else np.nan,
+            "hold_days": hold_days,
+        }
+    else:
+        summary = {
+            "n_days": len(dates), "dates": dates, "days_with_lhb": 0, "days_no_signal": len(dates),
+            "total_lhb": total_lhb_raw, "total_signals": 0, "avg_signals_per_day": 0.0,
+            "next_close_win_rate": np.nan, "next_close_avg": np.nan,
+            "next_intraday_win_rate": np.nan, "next_intraday_avg": np.nan,
+            "next_open_win_rate": np.nan, "next_open_avg": np.nan,
+            "next_close_win_rate_buyable": np.nan, "next_intraday_win_rate_buyable": np.nan,
+            "d3_win_rate": np.nan, "d3_avg": np.nan,
+            "d5_win_rate": np.nan, "d5_avg": np.nan,
+            "top1_win_rate": np.nan, "top1_avg": np.nan,
+            "max_next_close": np.nan, "min_next_close": np.nan,
+            "hold_days": hold_days,
+        }
+
+    return {
+        "summary": summary,
+        "daily": daily_df,
+        "trades": trades_df,
+        "diag": {"reasons": diag_reasons, "kline_samples": kline_samples, "dates": dates},
+    }
+
+
 def main():
     st.title("📈 龙虎榜选股（胜率优先版）")
-    st.caption("趋势向上 · 10日≤30% · 换手6-25% · 资金结构过滤 · 情绪过滤 · 前5只 · 宁缺毋滥")
+    st.caption("趋势向上 · N日涨幅可调 · 换手6-25% · 资金结构过滤 · 情绪过滤 · 支持历史回测 · 宁缺毋滥")
 
-    with st.expander("⚙️ 参数设置（默认偏严，想多出票可放宽）", expanded=False):
-        min_score = st.slider("最低总分（越高越严）", 10, 50, 25, 1)
-        max_gain10 = st.slider("近10日最大涨幅 %", 10, 60, 30, 5)
+    with st.expander("⚙️ 参数设置（当日选股与历史回测共用）", expanded=False):
+        gain_days = st.slider("近N日涨幅周期（1~10日）", 1, 10, 10, 1)
+        max_gain = st.slider(f"近{gain_days}日最大涨幅 %", 10, 60, 30, 5)
+        min_score = st.slider("最低总分 min_score", 10, 50, 25, 1)
         t_min, t_max = st.slider("换手率范围 %", 1, 40, (6, 25), 1)
         gc_days = st.slider("金叉最大天数（0=不限）", 0, 60, 15, 1)
         dev_ma5_pct = st.slider("最大偏离5日线 %（越小越严，防追高）", 5, 30, 12, 1)
         require_trend = st.checkbox("必须趋势向上", value=True)
-        use_sentiment = st.checkbox("启用市场情绪过滤（弱市自动收紧）", value=True)
+        use_sentiment = st.checkbox("当日选股启用市场情绪过滤", value=True)
         exclude_yizi = st.checkbox("剔除一字/准一字板（次日难买）", value=True)
 
     cfg = copy.deepcopy(DEFAULT_CFG)
+    cfg["thresholds"]["gain_days"] = gain_days
+    cfg["thresholds"]["max_gain_10d"] = float(max_gain)
     cfg["thresholds"]["min_score"] = min_score
-    cfg["thresholds"]["max_gain_10d"] = float(max_gain10)
     cfg["thresholds"]["turnover_min"] = float(t_min)
     cfg["thresholds"]["turnover_max"] = float(t_max)
     cfg["thresholds"]["golden_cross_max_days"] = gc_days
@@ -655,151 +972,32 @@ def main():
             st.session_state.lhb_date = find_latest_lhb_date()
 
     default_date = st.session_state.lhb_date or datetime.now().strftime("%Y-%m-%d")
-    date = st.text_input("龙虎榜日期（YYYY-MM-DD）", value=default_date)
 
-    run = st.button("🚀 开始选股", use_container_width=True, type="primary")
+    tab_live, tab_bt = st.tabs(["🎯 当日选股", "🧪 历史回测"])
 
-    if run:
-        with st.spinner(f"拉取 {date} 龙虎榜..."):
-            lhb, lhb_err = fetch_lhb(date)
-        if lhb is None or len(lhb) == 0:
-            st.warning(f"{date} 没有龙虎榜数据：{lhb_err}")
-            st.stop()
+    with tab_live:
+        date = st.text_input("龙虎榜日期（YYYY-MM-DD）", value=default_date, key="live_date_input")
+        run = st.button("🚀 开始选股", use_container_width=True, type="primary", key="run_live_btn")
 
-        raw_count = len(lhb)
-        lhb = lhb[
-            ~lhb["name"].apply(lambda n: any(k in str(n) for k in cfg["universe"]["exclude_name_keywords"]))
-        ].reset_index(drop=True)
-        lhb = lhb[
-            ~lhb["code"].apply(lambda c: any(str(c).startswith(p) for p in cfg["universe"]["exclude_prefixes"]))
-        ].reset_index(drop=True)
-        after_filter = len(lhb)
+        if run:
+            with st.spinner(f"拉取 {date} 龙虎榜..."):
+                lhb, lhb_err = fetch_lhb(date)
+            if lhb is None or len(lhb) == 0:
+                st.warning(f"{date} 没有龙虎榜数据：{lhb_err}")
+                st.stop()
 
-        with st.spinner("拉取主线题材..."):
-            themes = fetch_themes()
+            raw_count = len(lhb)
+            lhb = filter_universe(lhb, cfg)
+            after_filter = len(lhb)
 
-        if use_sentiment:
-            with st.spinner("判断市场情绪..."):
-                sentiment = fetch_sentiment(date)
-        else:
-            sentiment = {"state": "unknown", "text": "已关闭情绪过滤", "zt": None, "dt": None, "zb": None}
+            with st.spinner("拉取主线题材..."):
+                themes = fetch_themes()
 
-        eff_min_score = min_score
-        max_output = 5
-        if use_sentiment:
-            if sentiment["state"] == "extreme_weak":
-                eff_min_score += 10
-                max_output = 1
-            elif sentiment["state"] == "weak":
-                eff_min_score += 5
-                max_output = 2
-        cfg["thresholds"]["min_score"] = eff_min_score
+            if use_sentiment:
+                with st.spinner("判断市场情绪..."):
+                    sentiment = fetch_sentiment(date)
+            else:
+                sentiment = {"state": "unknown", "text": "已关闭情绪过滤", "zt": None, "dt": None, "zb": None}
 
-        progress = st.progress(0)
-        status = st.empty()
-        passed = []
-        reasons = Counter()
-        kline_fail = 0
-        kline_samples = []
-        total = len(lhb)
-
-        for i, (_, row) in enumerate(lhb.iterrows()):
-            code = str(row["code"]).zfill(6)
-            status.text(f"处理 {i+1}/{total}：{code} {row['name']}")
-            progress.progress((i + 1) / max(total, 1))
-
-            kline, kerr = fetch_kline(code, date)
-            feat = compute_features(kline, cfg) if kline is not None else None
-            if feat is None:
-                kline_fail += 1
-                reasons["K线拉取失败/不足120根"] += 1
-                if kerr and len(kline_samples) < 5:
-                    kline_samples.append(f"{code}: {kerr}")
-                continue
-
-            res, reason = evaluate(row, feat, cfg, dept=None, themes=themes,
-                                   sentiment_state=sentiment["state"])
-            if res is None:
-                reasons[reason] += 1
-                continue
-
-            dept = fetch_dept(code, date)
-            if dept is not None:
-                res2, reason2 = evaluate(row, feat, cfg, dept=dept, themes=themes,
-                                         sentiment_state=sentiment["state"])
-                if res2 is None:
-                    reasons[reason2] += 1
-                    continue
-                res = res2
-
-            passed.append(res)
-
-        progress.empty()
-        status.empty()
-
-        passed.sort(key=lambda x: x["score"], reverse=True)
-        top = passed[:max_output]
-
-        st.session_state["top"] = top
-        st.session_state["run_date"] = date
-        st.session_state["sentiment_text"] = sentiment["text"]
-        st.session_state["sentiment_state"] = sentiment["state"]
-        st.session_state["diag"] = {
-            "raw": raw_count,
-            "after_filter": after_filter,
-            "kline_fail": kline_fail,
-            "passed": len(passed),
-            "eff_min_score": eff_min_score,
-            "max_output": max_output,
-            "reasons": reasons,
-            "kline_samples": kline_samples,
-            "sentiment_text": sentiment["text"],
-            "sentiment_state": sentiment["state"],
-        }
-
-    top = st.session_state.get("top")
-    run_date = st.session_state.get("run_date")
-    diag = st.session_state.get("diag")
-
-    if top is not None:
-        if st.session_state.get("sentiment_text"):
-            st.info("市场情绪：" + st.session_state["sentiment_text"])
-
-        if not top:
-            st.warning("今日无符合条件标的，宁缺毋滥，建议空仓。")
-        else:
-            st.success(f"{run_date} 选出前 {len(top)} 只")
-            for i, r in enumerate(top, 1):
-                st.markdown(card_html(i, r), unsafe_allow_html=True)
-
-            df = pd.DataFrame(top)
-            csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
-            st.download_button("📄 下载 CSV", csv_bytes,
-                               file_name=f"result_{run_date}.csv", mime="text/csv",
-                               use_container_width=True)
-
-            png_path = f"/tmp/chart_{run_date}.png"
-            make_overall_png(top, png_path)
-            with open(png_path, "rb") as f:
-                png_bytes = f.read()
-            st.download_button("🖼️ 下载图片（红金蓝条形图）", png_bytes,
-                               file_name=f"chart_{run_date}.png", mime="image/png",
-                               use_container_width=True)
-
-        if diag:
-            with st.expander("🔍 诊断信息（为什么没选出来）", expanded=(len(top) == 0)):
-                st.write(f"当日龙虎榜原始：{diag['raw']}；剔除ST/板块后：{diag['after_filter']}")
-                st.write(f"K线失败/不足：{diag['kline_fail']}")
-                st.write(f"情绪状态：{diag['sentiment_text']}")
-                st.write(f"实际门槛：{diag['eff_min_score']}分；最多输出：{diag['max_output']}只")
-                st.write(f"最终通过：{diag['passed']}；输出：{len(top)}")
-                if diag["kline_samples"]:
-                    st.caption("K线失败示例：" + " ； ".join(diag["kline_samples"]))
-                if diag["reasons"]:
-                    rd = pd.DataFrame(diag["reasons"].items(), columns=["淘汰原因", "数量"]).sort_values("数量", ascending=False)
-                    st.dataframe(rd, use_container_width=True, hide_index=True)
-                st.caption("提示：参考概率是模型评分映射，不是统计保证；次日高开>5%/一字板不追，避免吃面。")
-
-
-if __name__ == "__main__":
-    main()
+            eff_min_score = min_score
+            max_output =

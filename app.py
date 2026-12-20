@@ -739,6 +739,7 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
 
     daily_rows = []
     trades = []
+    numeric_records = []
     diag_reasons = Counter()
     kline_samples = []
     total_lhb_raw = 0
@@ -753,7 +754,7 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
             daily_rows.append({
                 "信号日期": d, "龙虎榜数": 0, "筛选后": 0, "通过数": 0, "选出数": 0,
                 "选出股票及次日涨跌": "无数据",
-                "次日平均涨跌%": np.nan, "次日胜率": np.nan,
+                "次日平均涨跌%": "—", "次日胜率": "—",
             })
             progress.progress((idx + 1) / len(dates))
             continue
@@ -764,7 +765,7 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
             daily_rows.append({
                 "信号日期": d, "龙虎榜数": n_raw, "筛选后": 0, "通过数": 0, "选出数": 0,
                 "选出股票及次日涨跌": "全部剔除",
-                "次日平均涨跌%": np.nan, "次日胜率": np.nan,
+                "次日平均涨跌%": "—", "次日胜率": "—",
             })
             progress.progress((idx + 1) / len(dates))
             continue
@@ -834,11 +835,12 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
         passed.sort(key=lambda x: x[0]["score"], reverse=True)
         selected = passed[:max_out]
         day_records = []
+        day_numeric = []
 
         for rank, (res, full) in enumerate(selected, 1):
             future = full[full["date"] > d].reset_index(drop=True)
             signal_close = res["signal_close"]
-            next_date = ""
+            next_date = "—"
             next_open = np.nan
             next_close = np.nan
             next_close_ret = np.nan
@@ -875,7 +877,7 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
                 "信号日涨幅%": round(res["pct_chg"], 2),
                 "信号日换手%": round(res["turnover"], 2),
                 "龙虎榜净买(万)": round(res["lhb_net"] / 1e4, 1),
-                "次日日期": next_date if next_date else "—",
+                "次日日期": next_date,
                 "次日结果": fmt_ret_tag(next_close_ret),
                 "次日收盘涨跌%": fmt_pct(next_close_ret),
                 "次日开盘溢价%": fmt_pct(next_open_prem),
@@ -888,10 +890,20 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
             day_records.append(rec)
             trades.append(rec)
 
-        vals = [r["next_close_ret"] for r in day_records if pd.notna(r["next_close_ret"])]
-        stock_strs = []
-        for r in day_records:
-            stock_strs.append(f"{r['代码']} {r['名称']} {r['次日结果']}")
+            numeric_rec = {
+                "_next_close_ret": next_close_ret,
+                "_next_open_prem": next_open_prem,
+                "_next_intraday": next_intraday,
+                "_ret3": ret3,
+                "_ret5": ret5,
+                "_rank": rank,
+                "_signal_date": d,
+            }
+            day_numeric.append(numeric_rec)
+            numeric_records.append(numeric_rec)
+
+        vals = [r["_next_close_ret"] for r in day_numeric if pd.notna(r["_next_close_ret"])]
+        stock_strs = [f"{r['代码']} {r['名称']} {r['次日结果']}" for r in day_records]
 
         daily_rows.append({
             "信号日期": d,
@@ -909,62 +921,43 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
     status.empty()
 
     trades_df = pd.DataFrame(trades)
+    numeric_df = pd.DataFrame(numeric_records) if numeric_records else pd.DataFrame()
     daily_df = pd.DataFrame(daily_rows)
 
-    raw_close_series = []
-    raw_intraday_series = []
-    raw_open_series = []
-    raw_d3_series = []
-    raw_d5_series = []
-    one_word_count = 0
-
-    for r in trades:
-        tag = r["次日结果"]
-        # 从明细里重新算原始数值汇总
-        # 为了简化，直接从 trades_df 字符串不行，改存一份数值
-        pass
-
-    return {
-        "daily": daily_df,
-        "trades": trades_df,
-        "raw_records": trades,
-        "diag": {"reasons": diag_reasons, "kline_samples": kline_samples, "dates": dates, "total_lhb": total_lhb_raw},
-    }
-
-
-def summarize_records(records, hold_days):
-    if not records:
-        return {
-            "n_days": 0, "total_signals": 0, "days_no_signal": 0,
+    # 计算汇总指标
+    if len(numeric_df) > 0:
+        top1 = numeric_df[numeric_df["_rank"] == 1]
+        summary = {
+            "total_signals": len(numeric_df),
+            "next_close_win_rate": _wr(numeric_df["_next_close_ret"]),
+            "next_close_avg": _avg(numeric_df["_next_close_ret"]),
+            "next_open_win_rate": _wr(numeric_df["_next_open_prem"]),
+            "next_intraday_win_rate": _wr(numeric_df["_next_intraday"]),
+            "top1_win_rate": _wr(top1["_next_close_ret"]) if len(top1) else np.nan,
+            "top1_avg": _avg(top1["_next_close_ret"]) if len(top1) else np.nan,
+            "d1_win_rate": _wr(numeric_df["_next_close_ret"]),
+            "d1_avg": _avg(numeric_df["_next_close_ret"]),
+            "d3_win_rate": _wr(numeric_df["_ret3"]),
+            "d3_avg": _avg(numeric_df["_ret3"]),
+            "d5_win_rate": _wr(numeric_df["_ret5"]),
+            "d5_avg": _avg(numeric_df["_ret5"]),
+        }
+    else:
+        summary = {
+            "total_signals": 0,
             "next_close_win_rate": np.nan, "next_close_avg": np.nan,
             "next_open_win_rate": np.nan, "next_intraday_win_rate": np.nan,
             "top1_win_rate": np.nan, "top1_avg": np.nan,
             "d1_win_rate": np.nan, "d1_avg": np.nan,
             "d3_win_rate": np.nan, "d3_avg": np.nan,
             "d5_win_rate": np.nan, "d5_avg": np.nan,
-            "avg_signals_per_day": 0.0,
         }
-    # 这里 records 里的数值字段在 run_backtest 中应保留数值列
-    df = pd.DataFrame(records)
-    n_days = df["信号日期"].nunique() if len(df) else 0
-    top1 = df[df["排名"] == 1]
+
     return {
-        "n_days": n_days,
-        "total_signals": len(df),
-        "avg_signals_per_day": len(df) / max(n_days, 1),
-        "next_close_win_rate": _wr(df["_next_close_ret"]),
-        "next_close_avg": _avg(df["_next_close_ret"]),
-        "next_open_win_rate": _wr(df["_next_open_prem"]),
-        "next_intraday_win_rate": _wr(df["_next_intraday"]),
-        "top1_win_rate": _wr(top1["_next_close_ret"]) if len(top1) else np.nan,
-        "top1_avg": _avg(top1["_next_close_ret"]) if len(top1) else np.nan,
-        "d1_win_rate": _wr(df["_next_close_ret"]),
-        "d1_avg": _avg(df["_next_close_ret"]),
-        "d3_win_rate": _wr(df["_ret3"]),
-        "d3_avg": _avg(df["_ret3"]),
-        "d5_win_rate": _wr(df["_ret5"]),
-        "d5_avg": _avg(df["_ret5"]),
-        "hold_days": hold_days,
+        "daily": daily_df,
+        "trades": trades_df,
+        "summary": summary,
+        "diag": {"reasons": diag_reasons, "kline_samples": kline_samples, "dates": dates, "total_lhb": total_lhb_raw},
     }
 
 
@@ -1164,36 +1157,11 @@ def main():
         if bt_res is not None:
             daily_df = bt_res["daily"]
             trades_df = bt_res["trades"]
+            summary = bt_res["summary"]
             diag_bt = bt_res["diag"]
 
-            # 数值汇总直接从 daily/trades 字符串算不方便，所以用内部重新计算
-            # 从 trades_df 里解析涨跌百分比
-            def parse_pct(x):
-                if x is None or x == "—" or not isinstance(x, str):
-                    return np.nan
-                try:
-                    return float(x.replace("%", "").replace("+", ""))
-                except Exception:
-                    return np.nan
-
-            if len(trades_df) > 0:
-                nc = trades_df["次日收盘涨跌%"].apply(parse_pct)
-                no = trades_df["次日开盘溢价%"].apply(parse_pct)
-                ni = trades_df["次日开盘买收盘卖%"].apply(parse_pct)
-                d3 = trades_df["3日涨跌%"].apply(parse_pct)
-                d5 = trades_df["5日涨跌%"].apply(parse_pct)
-                top1 = trades_df[trades_df["排名"] == 1]
-                top1_nc = top1["次日收盘涨跌%"].apply(parse_pct)
-            else:
-                nc = pd.Series(dtype=float)
-                no = pd.Series(dtype=float)
-                ni = pd.Series(dtype=float)
-                d3 = pd.Series(dtype=float)
-                d5 = pd.Series(dtype=float)
-                top1_nc = pd.Series(dtype=float)
-
             n_days = len(diag_bt["dates"])
-            total_signals = len(trades_df)
+            total_signals = summary["total_signals"]
             no_signal_days = int((daily_df["选出数"] == 0).sum()) if len(daily_df) else n_days
 
             st.markdown("### 📊 回测汇总")
@@ -1203,19 +1171,19 @@ def main():
             m3.metric("总选股数", f"{total_signals} 只")
 
             c1, c2, c3 = st.columns(3)
-            c1.metric("次日收盘胜率", f"{_wr(nc)*100:.1f}%" if pd.notna(_wr(nc)) else "—")
-            c2.metric("次日平均涨跌", fmt_pct(_avg(nc)))
-            c3.metric("次日开盘溢价胜率", f"{_wr(no)*100:.1f}%" if pd.notna(_wr(no)) else "—")
+            c1.metric("次日收盘胜率", f"{summary['next_close_win_rate']*100:.1f}%" if pd.notna(summary['next_close_win_rate']) else "—")
+            c2.metric("次日平均涨跌", fmt_pct(summary['next_close_avg']))
+            c3.metric("次日开盘溢价胜率", f"{summary['next_open_win_rate']*100:.1f}%" if pd.notna(summary['next_open_win_rate']) else "—")
 
             c4, c5, c6 = st.columns(3)
-            c4.metric("次日开盘买收盘卖胜率", f"{_wr(ni)*100:.1f}%" if pd.notna(_wr(ni)) else "—")
-            c5.metric("Top1 次日胜率", f"{_wr(top1_nc)*100:.1f}%" if pd.notna(_wr(top1_nc)) else "—")
-            c6.metric("Top1 次日平均", fmt_pct(_avg(top1_nc)))
+            c4.metric("次日开盘买收盘卖胜率", f"{summary['next_intraday_win_rate']*100:.1f}%" if pd.notna(summary['next_intraday_win_rate']) else "—")
+            c5.metric("Top1 次日胜率", f"{summary['top1_win_rate']*100:.1f}%" if pd.notna(summary['top1_win_rate']) else "—")
+            c6.metric("Top1 次日平均", fmt_pct(summary['top1_avg']))
 
             c7, c8, c9 = st.columns(3)
-            hold_series = {1: nc, 3: d3, 5: d5}[bt_hold]
-            c7.metric(f"{bt_hold}日胜率", f"{_wr(hold_series)*100:.1f}%" if pd.notna(_wr(hold_series)) else "—")
-            c8.metric(f"{bt_hold}日平均", fmt_pct(_avg(hold_series)))
+            hold_key = f"d{bt_hold}"
+            c7.metric(f"{bt_hold}日胜率", f"{summary[f'{hold_key}_win_rate']*100:.1f}%" if pd.notna(summary[f'{hold_key}_win_rate']) else "—")
+            c8.metric(f"{bt_hold}日平均", fmt_pct(summary[f'{hold_key}_avg']))
             c9.metric("每日平均选股", f"{total_signals / max(n_days,1):.2f} 只")
 
             st.caption("🔴 红=次日上涨，🟢 绿=次日下跌；次日收盘涨跌%=次日收盘价相对信号日收盘价。")

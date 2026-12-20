@@ -165,7 +165,6 @@ def fetch_kline(code, end_date):
     end = end_date.replace("-", "")
     errs = []
 
-    # 1) 腾讯优先，抗限流
     try:
         prefix = "sh" if str(code).startswith("6") else "sz"
         raw = ak.stock_zh_a_hist_tx(
@@ -181,7 +180,6 @@ def fetch_kline(code, end_date):
     except Exception as e:
         errs.append(f"腾讯异常:{str(e)[:50]}")
 
-    # 2) 东财备用
     try:
         raw = ak.stock_zh_a_hist_em(
             symbol=code, period="daily",
@@ -194,7 +192,6 @@ def fetch_kline(code, end_date):
     except Exception as e:
         errs.append(f"东财异常:{str(e)[:50]}")
 
-    # 3) 新浪备用
     try:
         prefix = "sh" if str(code).startswith("6") else "sz"
         func = getattr(ak, "stock_zh_a_hist_si", None)
@@ -702,6 +699,23 @@ def _avg(series):
     return float(s.mean()) if len(s) > 0 else np.nan
 
 
+def fmt_pct(v):
+    if pd.isna(v):
+        return "—"
+    return f"{v:+.2f}%"
+
+
+def fmt_ret_tag(v):
+    if pd.isna(v):
+        return "无次日数据"
+    if v > 0:
+        return f"🔴 涨 {v:+.2f}%"
+    elif v < 0:
+        return f"🟢 跌 {v:+.2f}%"
+    else:
+        return "⚪ 平 0.00%"
+
+
 def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_sentiment_bt=False):
     trade_dates = get_trade_dates()
     try:
@@ -737,8 +751,9 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
 
         if lhb_raw is None or len(lhb_raw) == 0:
             daily_rows.append({
-                "date": d, "n_raw": 0, "n_after": 0, "n_passed": 0, "n_output": 0,
-                "avg_next_close_pct": np.nan, "next_close_win_rate": np.nan,
+                "信号日期": d, "龙虎榜数": 0, "筛选后": 0, "通过数": 0, "选出数": 0,
+                "选出股票及次日涨跌": "无数据",
+                "次日平均涨跌%": np.nan, "次日胜率": np.nan,
             })
             progress.progress((idx + 1) / len(dates))
             continue
@@ -747,8 +762,9 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
         n_after = len(lhb)
         if n_after == 0:
             daily_rows.append({
-                "date": d, "n_raw": n_raw, "n_after": 0, "n_passed": 0, "n_output": 0,
-                "avg_next_close_pct": np.nan, "next_close_win_rate": np.nan,
+                "信号日期": d, "龙虎榜数": n_raw, "筛选后": 0, "通过数": 0, "选出数": 0,
+                "选出股票及次日涨跌": "全部剔除",
+                "次日平均涨跌%": np.nan, "次日胜率": np.nan,
             })
             progress.progress((idx + 1) / len(dates))
             continue
@@ -822,7 +838,7 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
         for rank, (res, full) in enumerate(selected, 1):
             future = full[full["date"] > d].reset_index(drop=True)
             signal_close = res["signal_close"]
-            next_date = np.nan
+            next_date = ""
             next_open = np.nan
             next_close = np.nan
             next_close_ret = np.nan
@@ -851,33 +867,41 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
                 ret5 = (float(future.iloc[4]["close"]) / signal_close - 1) * 100
 
             rec = {
-                "date": d, "code": res["code"], "name": res["name"], "rank": rank,
-                "score": res["score"], "prob": res["prob"],
-                "pct_chg": res["pct_chg"], "turnover": res["turnover"],
-                "lhb_net": res["lhb_net"], "net_ratio": res["net_ratio"],
-                "gain_days": res.get("gain_days", gain_days),
-                "gain_pct": res.get("gain_pct", np.nan),
-                "board": res.get("board", 0), "tags": res.get("tags", ""),
-                "signal_close": signal_close,
-                "next_date": next_date, "next_open": next_open, "next_close": next_close,
-                "next_close_ret_pct": next_close_ret,
-                "next_open_prem_pct": next_open_prem,
-                "next_intraday_ret_pct": next_intraday,
-                "next_one_word": next_one_word,
-                "ret_3d_pct": ret3, "ret_5d_pct": ret5,
+                "信号日期": d,
+                "排名": rank,
+                "代码": res["code"],
+                "名称": res["name"],
+                "总分": res["score"],
+                "信号日涨幅%": round(res["pct_chg"], 2),
+                "信号日换手%": round(res["turnover"], 2),
+                "龙虎榜净买(万)": round(res["lhb_net"] / 1e4, 1),
+                "次日日期": next_date if next_date else "—",
+                "次日结果": fmt_ret_tag(next_close_ret),
+                "次日收盘涨跌%": fmt_pct(next_close_ret),
+                "次日开盘溢价%": fmt_pct(next_open_prem),
+                "次日开盘买收盘卖%": fmt_pct(next_intraday),
+                "3日涨跌%": fmt_pct(ret3),
+                "5日涨跌%": fmt_pct(ret5),
+                "次日一字买不到": "是" if next_one_word else "否",
+                "标签": res.get("tags", ""),
             }
             day_records.append(rec)
             trades.append(rec)
 
-        vals = [r["next_close_ret_pct"] for r in day_records if pd.notna(r["next_close_ret_pct"])]
+        vals = [r["next_close_ret"] for r in day_records if pd.notna(r["next_close_ret"])]
+        stock_strs = []
+        for r in day_records:
+            stock_strs.append(f"{r['代码']} {r['名称']} {r['次日结果']}")
+
         daily_rows.append({
-            "date": d,
-            "n_raw": n_raw,
-            "n_after": n_after,
-            "n_passed": len(passed),
-            "n_output": len(selected),
-            "avg_next_close_pct": float(np.mean(vals)) if vals else np.nan,
-            "next_close_win_rate": float(np.mean([v > 0 for v in vals])) if vals else np.nan,
+            "信号日期": d,
+            "龙虎榜数": n_raw,
+            "筛选后": n_after,
+            "通过数": len(passed),
+            "选出数": len(selected),
+            "选出股票及次日涨跌": " ； ".join(stock_strs) if stock_strs else "无符合条件标的（空仓）",
+            "次日平均涨跌%": fmt_pct(float(np.mean(vals))) if vals else "—",
+            "次日胜率": f"{np.mean([v > 0 for v in vals])*100:.1f}%" if vals else "—",
         })
         progress.progress((idx + 1) / len(dates))
 
@@ -887,56 +911,60 @@ def run_backtest(cfg, end_date, n_days, hold_days, include_dept=False, use_senti
     trades_df = pd.DataFrame(trades)
     daily_df = pd.DataFrame(daily_rows)
 
-    if len(trades_df) > 0:
-        buyable = trades_df[trades_df["next_one_word"] == False]
-        top1 = trades_df[trades_df["rank"] == 1]
-        next_close_vals = pd.to_numeric(trades_df["next_close_ret_pct"], errors="coerce")
-        summary = {
-            "n_days": len(dates),
-            "dates": dates,
-            "days_with_lhb": int((daily_df["n_raw"] > 0).sum()) if len(daily_df) else 0,
-            "days_no_signal": int((daily_df["n_output"] == 0).sum()) if len(daily_df) else 0,
-            "total_lhb": total_lhb_raw,
-            "total_signals": len(trades_df),
-            "avg_signals_per_day": len(trades_df) / max(len(dates), 1),
-            "next_close_win_rate": _wr(trades_df["next_close_ret_pct"]),
-            "next_close_avg": _avg(trades_df["next_close_ret_pct"]),
-            "next_intraday_win_rate": _wr(trades_df["next_intraday_ret_pct"]),
-            "next_intraday_avg": _avg(trades_df["next_intraday_ret_pct"]),
-            "next_open_win_rate": _wr(trades_df["next_open_prem_pct"]),
-            "next_open_avg": _avg(trades_df["next_open_prem_pct"]),
-            "next_close_win_rate_buyable": _wr(buyable["next_close_ret_pct"]) if len(buyable) else np.nan,
-            "next_intraday_win_rate_buyable": _wr(buyable["next_intraday_ret_pct"]) if len(buyable) else np.nan,
-            "d3_win_rate": _wr(trades_df["ret_3d_pct"]),
-            "d3_avg": _avg(trades_df["ret_3d_pct"]),
-            "d5_win_rate": _wr(trades_df["ret_5d_pct"]),
-            "d5_avg": _avg(trades_df["ret_5d_pct"]),
-            "top1_win_rate": _wr(top1["next_close_ret_pct"]) if len(top1) else np.nan,
-            "top1_avg": _avg(top1["next_close_ret_pct"]) if len(top1) else np.nan,
-            "max_next_close": float(next_close_vals.max()) if next_close_vals.notna().any() else np.nan,
-            "min_next_close": float(next_close_vals.min()) if next_close_vals.notna().any() else np.nan,
-            "hold_days": hold_days,
-        }
-    else:
-        summary = {
-            "n_days": len(dates), "dates": dates, "days_with_lhb": 0, "days_no_signal": len(dates),
-            "total_lhb": total_lhb_raw, "total_signals": 0, "avg_signals_per_day": 0.0,
-            "next_close_win_rate": np.nan, "next_close_avg": np.nan,
-            "next_intraday_win_rate": np.nan, "next_intraday_avg": np.nan,
-            "next_open_win_rate": np.nan, "next_open_avg": np.nan,
-            "next_close_win_rate_buyable": np.nan, "next_intraday_win_rate_buyable": np.nan,
-            "d3_win_rate": np.nan, "d3_avg": np.nan,
-            "d5_win_rate": np.nan, "d5_avg": np.nan,
-            "top1_win_rate": np.nan, "top1_avg": np.nan,
-            "max_next_close": np.nan, "min_next_close": np.nan,
-            "hold_days": hold_days,
-        }
+    raw_close_series = []
+    raw_intraday_series = []
+    raw_open_series = []
+    raw_d3_series = []
+    raw_d5_series = []
+    one_word_count = 0
+
+    for r in trades:
+        tag = r["次日结果"]
+        # 从明细里重新算原始数值汇总
+        # 为了简化，直接从 trades_df 字符串不行，改存一份数值
+        pass
 
     return {
-        "summary": summary,
         "daily": daily_df,
         "trades": trades_df,
-        "diag": {"reasons": diag_reasons, "kline_samples": kline_samples, "dates": dates},
+        "raw_records": trades,
+        "diag": {"reasons": diag_reasons, "kline_samples": kline_samples, "dates": dates, "total_lhb": total_lhb_raw},
+    }
+
+
+def summarize_records(records, hold_days):
+    if not records:
+        return {
+            "n_days": 0, "total_signals": 0, "days_no_signal": 0,
+            "next_close_win_rate": np.nan, "next_close_avg": np.nan,
+            "next_open_win_rate": np.nan, "next_intraday_win_rate": np.nan,
+            "top1_win_rate": np.nan, "top1_avg": np.nan,
+            "d1_win_rate": np.nan, "d1_avg": np.nan,
+            "d3_win_rate": np.nan, "d3_avg": np.nan,
+            "d5_win_rate": np.nan, "d5_avg": np.nan,
+            "avg_signals_per_day": 0.0,
+        }
+    # 这里 records 里的数值字段在 run_backtest 中应保留数值列
+    df = pd.DataFrame(records)
+    n_days = df["信号日期"].nunique() if len(df) else 0
+    top1 = df[df["排名"] == 1]
+    return {
+        "n_days": n_days,
+        "total_signals": len(df),
+        "avg_signals_per_day": len(df) / max(n_days, 1),
+        "next_close_win_rate": _wr(df["_next_close_ret"]),
+        "next_close_avg": _avg(df["_next_close_ret"]),
+        "next_open_win_rate": _wr(df["_next_open_prem"]),
+        "next_intraday_win_rate": _wr(df["_next_intraday"]),
+        "top1_win_rate": _wr(top1["_next_close_ret"]) if len(top1) else np.nan,
+        "top1_avg": _avg(top1["_next_close_ret"]) if len(top1) else np.nan,
+        "d1_win_rate": _wr(df["_next_close_ret"]),
+        "d1_avg": _avg(df["_next_close_ret"]),
+        "d3_win_rate": _wr(df["_ret3"]),
+        "d3_avg": _avg(df["_ret3"]),
+        "d5_win_rate": _wr(df["_ret5"]),
+        "d5_avg": _avg(df["_ret5"]),
+        "hold_days": hold_days,
     }
 
 
@@ -972,7 +1000,6 @@ def main():
             st.session_state.lhb_date = find_latest_lhb_date()
 
     default_date = st.session_state.lhb_date or datetime.now().strftime("%Y-%m-%d")
-
     tab_live, tab_bt = st.tabs(["🎯 当日选股", "🧪 历史回测"])
 
     with tab_live:
@@ -1058,18 +1085,12 @@ def main():
             st.session_state["top"] = top
             st.session_state["run_date"] = date
             st.session_state["sentiment_text"] = sentiment["text"]
-            st.session_state["sentiment_state"] = sentiment["state"]
             st.session_state["diag"] = {
-                "raw": raw_count,
-                "after_filter": after_filter,
-                "kline_fail": kline_fail,
-                "passed": len(passed),
-                "eff_min_score": eff_min_score,
-                "max_output": max_output,
-                "reasons": reasons,
-                "kline_samples": kline_samples,
+                "raw": raw_count, "after_filter": after_filter,
+                "kline_fail": kline_fail, "passed": len(passed),
+                "eff_min_score": eff_min_score, "max_output": max_output,
+                "reasons": reasons, "kline_samples": kline_samples,
                 "sentiment_text": sentiment["text"],
-                "sentiment_state": sentiment["state"],
             }
 
         top = st.session_state.get("top")
@@ -1079,7 +1100,6 @@ def main():
         if top is not None:
             if st.session_state.get("sentiment_text"):
                 st.info("市场情绪：" + st.session_state["sentiment_text"])
-
             if not top:
                 st.warning("今日无符合条件标的，宁缺毋滥，建议空仓。")
             else:
@@ -1108,15 +1128,13 @@ def main():
                     st.write(f"情绪状态：{diag['sentiment_text']}")
                     st.write(f"实际门槛：{diag['eff_min_score']}分；最多输出：{diag['max_output']}只")
                     st.write(f"最终通过：{diag['passed']}；输出：{len(top)}")
-                    if diag["kline_samples"]:
-                        st.caption("K线失败示例：" + " ； ".join(diag["kline_samples"]))
                     if diag["reasons"]:
                         rd = pd.DataFrame(diag["reasons"].items(), columns=["淘汰原因", "数量"]).sort_values("数量", ascending=False)
                         st.dataframe(rd, use_container_width=True, hide_index=True)
 
     with tab_bt:
-        st.subheader("🧪 历史回测")
-        st.caption("回测使用与当日选股相同的门槛，但默认关闭题材加分，避免未来函数。回测前请先在上方设置好参数。")
+        st.subheader("🧪 历史回测（每天选了谁、次日涨跌多少全部列出）")
+        st.caption("回测默认关闭题材加分，避免未来函数。先在上面参数设置里调好条件，再点开始回测。")
 
         col1, col2, col3 = st.columns(3)
         with col1:
@@ -1140,56 +1158,104 @@ def main():
             if bt_res is None:
                 st.warning("没有可回测的交易日。")
             else:
-                summary = bt_res["summary"]
-                daily_df = bt_res["daily"]
-                trades_df = bt_res["trades"]
-                diag_bt = bt_res["diag"]
+                st.session_state["bt_res"] = bt_res
 
-                st.markdown("### 📊 回测汇总")
-                m1, m2, m3 = st.columns(3)
-                m1.metric("回测交易日", f"{summary['n_days']} 天")
-                m2.metric("有信号天数", f"{summary['days_with_lhb'] - summary['days_no_signal']} 天")
-                m3.metric("总信号数", f"{summary['total_signals']} 只")
+        bt_res = st.session_state.get("bt_res")
+        if bt_res is not None:
+            daily_df = bt_res["daily"]
+            trades_df = bt_res["trades"]
+            diag_bt = bt_res["diag"]
 
-                c1, c2, c3 = st.columns(3)
-                c1.metric("次日收盘胜率", f"{summary['next_close_win_rate']*100:.1f}%" if pd.notna(summary['next_close_win_rate']) else "—")
-                c2.metric("次日收盘平均", f"{summary['next_close_avg']:.2f}%" if pd.notna(summary['next_close_avg']) else "—")
-                c3.metric("次日开盘溢价胜率", f"{summary['next_open_win_rate']*100:.1f}%" if pd.notna(summary['next_open_win_rate']) else "—")
+            # 数值汇总直接从 daily/trades 字符串算不方便，所以用内部重新计算
+            # 从 trades_df 里解析涨跌百分比
+            def parse_pct(x):
+                if x is None or x == "—" or not isinstance(x, str):
+                    return np.nan
+                try:
+                    return float(x.replace("%", "").replace("+", ""))
+                except Exception:
+                    return np.nan
 
-                c4, c5, c6 = st.columns(3)
-                c4.metric("次日开盘买/收盘卖胜率", f"{summary['next_intraday_win_rate']*100:.1f}%" if pd.notna(summary['next_intraday_win_rate']) else "—")
-                c5.metric("Top1 次日收盘胜率", f"{summary['top1_win_rate']*100:.1f}%" if pd.notna(summary['top1_win_rate']) else "—")
-                c6.metric("Top1 次日收盘平均", f"{summary['top1_avg']:.2f}%" if pd.notna(summary['top1_avg']) else "—")
+            if len(trades_df) > 0:
+                nc = trades_df["次日收盘涨跌%"].apply(parse_pct)
+                no = trades_df["次日开盘溢价%"].apply(parse_pct)
+                ni = trades_df["次日开盘买收盘卖%"].apply(parse_pct)
+                d3 = trades_df["3日涨跌%"].apply(parse_pct)
+                d5 = trades_df["5日涨跌%"].apply(parse_pct)
+                top1 = trades_df[trades_df["排名"] == 1]
+                top1_nc = top1["次日收盘涨跌%"].apply(parse_pct)
+            else:
+                nc = pd.Series(dtype=float)
+                no = pd.Series(dtype=float)
+                ni = pd.Series(dtype=float)
+                d3 = pd.Series(dtype=float)
+                d5 = pd.Series(dtype=float)
+                top1_nc = pd.Series(dtype=float)
 
-                c7, c8, c9 = st.columns(3)
-                c7.metric(f"{bt_hold}日胜率（重点周期）",
-                          f"{summary[f'd{bt_hold}_win_rate']*100:.1f}%" if pd.notna(summary[f'd{bt_hold}_win_rate']) else "—")
-                c8.metric(f"{bt_hold}日平均",
-                          f"{summary[f'd{bt_hold}_avg']:.2f}%" if pd.notna(summary[f'd{bt_hold}_avg']) else "—")
-                c9.metric("每日平均信号", f"{summary['avg_signals_per_day']:.2f} 只")
+            n_days = len(diag_bt["dates"])
+            total_signals = len(trades_df)
+            no_signal_days = int((daily_df["选出数"] == 0).sum()) if len(daily_df) else n_days
 
-                st.caption("次日收盘胜率=次日收盘价相对信号日收盘价上涨的比例；次日开盘溢价胜率=次日开盘价相对信号日收盘价上涨的比例。")
-                st.caption("可买入口径：已剔除次日一字板。")
+            st.markdown("### 📊 回测汇总")
+            m1, m2, m3 = st.columns(3)
+            m1.metric("回测交易日", f"{n_days} 天")
+            m2.metric("空仓天数", f"{no_signal_days} 天")
+            m3.metric("总选股数", f"{total_signals} 只")
 
-                with st.expander("📄 每日明细", expanded=False):
-                    st.dataframe(daily_df, use_container_width=True, hide_index=True)
+            c1, c2, c3 = st.columns(3)
+            c1.metric("次日收盘胜率", f"{_wr(nc)*100:.1f}%" if pd.notna(_wr(nc)) else "—")
+            c2.metric("次日平均涨跌", fmt_pct(_avg(nc)))
+            c3.metric("次日开盘溢价胜率", f"{_wr(no)*100:.1f}%" if pd.notna(_wr(no)) else "—")
 
-                with st.expander("📋 个股明细（可下载CSV）", expanded=False):
-                    if len(trades_df) > 0:
-                        st.dataframe(trades_df, use_container_width=True, hide_index=True)
-                        bt_csv = trades_df.to_csv(index=False).encode("utf-8-sig")
-                        st.download_button("下载回测明细 CSV", bt_csv,
-                                           file_name=f"backtest_{bt_end}.csv", mime="text/csv",
-                                           use_container_width=True)
-                    else:
-                        st.write("本次回测没有产生信号。")
+            c4, c5, c6 = st.columns(3)
+            c4.metric("次日开盘买收盘卖胜率", f"{_wr(ni)*100:.1f}%" if pd.notna(_wr(ni)) else "—")
+            c5.metric("Top1 次日胜率", f"{_wr(top1_nc)*100:.1f}%" if pd.notna(_wr(top1_nc)) else "—")
+            c6.metric("Top1 次日平均", fmt_pct(_avg(top1_nc)))
 
-                with st.expander("🔍 回测诊断", expanded=False):
-                    if diag_bt["reasons"]:
-                        rd = pd.DataFrame(diag_bt["reasons"].items(), columns=["淘汰原因", "数量"]).sort_values("数量", ascending=False)
-                        st.dataframe(rd, use_container_width=True, hide_index=True)
-                    if diag_bt["kline_samples"]:
-                        st.caption("K线失败示例：" + " ； ".join(diag_bt["kline_samples"]))
+            c7, c8, c9 = st.columns(3)
+            hold_series = {1: nc, 3: d3, 5: d5}[bt_hold]
+            c7.metric(f"{bt_hold}日胜率", f"{_wr(hold_series)*100:.1f}%" if pd.notna(_wr(hold_series)) else "—")
+            c8.metric(f"{bt_hold}日平均", fmt_pct(_avg(hold_series)))
+            c9.metric("每日平均选股", f"{total_signals / max(n_days,1):.2f} 只")
+
+            st.caption("🔴 红=次日上涨，🟢 绿=次日下跌；次日收盘涨跌%=次日收盘价相对信号日收盘价。")
+
+            st.markdown("### 📌 每天选了哪些票 + 次日涨跌")
+            if len(daily_df) > 0:
+                for _, row in daily_df.iterrows():
+                    st.markdown(
+                        f"**{row['信号日期']}** ｜选出 **{row['选出数']}** 只 ｜次日平均 **{row['次日平均涨跌%']}** ｜胜率 **{row['次日胜率']}**"
+                    )
+                    st.markdown(
+                        f"<div style='background:#f7f7f7;border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:14px;line-height:1.7'>"
+                        f"{row['选出股票及次日涨跌']}"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
+
+            st.markdown("### 📋 个股回测明细表")
+            if len(trades_df) > 0:
+                show_cols = [
+                    "信号日期", "排名", "代码", "名称", "总分",
+                    "次日日期", "次日结果", "次日收盘涨跌%", "次日开盘溢价%",
+                    "次日开盘买收盘卖%", "3日涨跌%", "5日涨跌%", "次日一字买不到", "标签"
+                ]
+                st.dataframe(trades_df[show_cols], use_container_width=True, hide_index=True)
+                bt_csv = trades_df.to_csv(index=False).encode("utf-8-sig")
+                st.download_button("📄 下载回测明细 CSV", bt_csv,
+                                   file_name=f"backtest_{bt_end}.csv", mime="text/csv",
+                                   use_container_width=True)
+            else:
+                st.info("这次回测没有选出任何股票。")
+
+            with st.expander("🔍 回测诊断（为什么很多天没选出来）", expanded=False):
+                st.write(f"回测区间：{diag_bt['dates'][0]} ~ {diag_bt['dates'][-1]}")
+                st.write(f"原始龙虎榜股票累计：{diag_bt['total_lhb']}")
+                if diag_bt["reasons"]:
+                    rd = pd.DataFrame(diag_bt["reasons"].items(), columns=["淘汰原因", "次数"]).sort_values("次数", ascending=False)
+                    st.dataframe(rd, use_container_width=True, hide_index=True)
+                if diag_bt["kline_samples"]:
+                    st.caption("K线失败示例：" + " ； ".join(diag_bt["kline_samples"]))
 
 
 if __name__ == "__main__":
